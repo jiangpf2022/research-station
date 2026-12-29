@@ -13,58 +13,103 @@ button:disabled{opacity:.6;cursor:default}
 <body><main><form id="f" autocomplete="off">
 <input id="pw" type="password" aria-label="密码" autofocus>
 <button id="go" type="submit">→</button>
-<div id="msg" role="status"></div>
+<small style="width:100%;text-align:center;color:#516367">此浏览器记住已解锁的项目 30 天。共用设备请在离开前退出。</small><div id="msg" role="status"></div>
 <div id="open" style="width:100%;text-align:center"></div>
 </form></main>
 <script>
 // Per-project unlock: try the password against every entry's check value; a match stores that entry's
-// non-extractable AES key in IndexedDB (read by sw.js) and opens the project's home page.
+// unlock material in IndexedDB (read by sw.js) and opens the project's home page.
 const BASE = location.pathname.replace(/\/(index\.html)?$/, '');
 const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 function idb(){return new Promise((ok,no)=>{const r=indexedDB.open('ps-vault-v2',1);r.onupgradeneeded=()=>r.result.createObjectStore('k');r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)})}
-const KEEP_MS = 3 * 24 * 3600 * 1000;   // an unlocked project stays open in this browser for 3 days
+const KEEP_MS = 30 * 24 * 3600 * 1000;   // an unlocked project stays open in this browser for 30 days
 async function put(id,key){const db=await idb();await new Promise((ok,no)=>{const t=db.transaction('k','readwrite');t.objectStore('k').put({raw: key, exp: Date.now() + KEEP_MS},id);t.oncomplete=ok;t.onerror=()=>no(t.error)})}
 async function clearAll(){const db=await idb();await new Promise(ok=>{const t=db.transaction('k','readwrite');t.objectStore('k').clear();t.oncomplete=ok})}
 async function dec(key,buf){return crypto.subtle.decrypt({name:'AES-CBC',iv:buf.slice(0,16)},key,buf.slice(16))}
 const params = new URLSearchParams(location.search);
-if (params.has('logout')) { clearAll().then(()=>{ history.replaceState(null,'',BASE+'/'); }); }
-// Projects already unlocked in THIS browser (and not yet expired) get a direct link under the box.
-(async () => {
-  if (params.has('logout')) return;
-  try {
-    const db = await idb();
-    const rows = await new Promise(ok=>{const out=[];const c=db.transaction('k').objectStore('k').openCursor();c.onsuccess=()=>{const r=c.result;if(r){out.push({id:r.key,v:r.value});r.continue()}else ok(out)};c.onerror=()=>ok(out)});
-    const box = document.getElementById('open'), now = Date.now();
-    const cfg = await (await fetch(BASE + '/config.json', {cache:'no-store'})).json();
-    let live = 0;
-    for (const r of rows) {
-      if (!r.v || !r.v.raw || !(r.v.exp > now)) continue;
-      try {
-        const k = await crypto.subtle.importKey('raw', r.v.raw, {name:'AES-CBC'}, false, ['decrypt']);
-        const t = JSON.parse(new TextDecoder().decode(await dec(k, await (await fetch(BASE + '/m/' + r.id + '.bin', {cache:'no-store'})).arrayBuffer())));
-        const reg = await navigator.serviceWorker.getRegistration(BASE + '/app/');
-        if (!reg) await navigator.serviceWorker.register(BASE + '/sw.js', {scope: BASE + '/app/'});
-        const a = document.createElement('a');
-        a.href = BASE + '/app' + t.__home__;
-        a.textContent = t.__title__ || t.__home__.split('/').pop();
-        a.style.cssText = 'display:inline-block;margin:.6rem .5rem 0;color:#14635f';
-        box.appendChild(a); live++;
-      } catch (_) {}
-    }
-    if (cfg.g && live && live === cfg.entries.length) {      // every project open here: offer the station-wide pages
-      const a = document.createElement('a');
-      a.href = BASE + '/app/'; a.textContent = '全部页面';
-      a.style.cssText = 'display:inline-block;margin:.6rem .5rem 0;color:#14635f;font-weight:650';
-      box.prepend(a);
-    }
-  } catch (_) {}
-})();
+
+const msg=document.getElementById('msg'), go=document.getElementById('go');
+const next=params.get('next');
+function wants(t){
+  return next && /^\/(?!\/)/.test(next) && !/[\\\u0000-\u001f]/.test(next) &&
+    Array.isArray(t[next]||t[next.split('?')[0]]);
+}
+async function register(){
+  const reg=await navigator.serviceWorker.register(BASE+'/sw.js',{scope:BASE+'/app/'});
+  const sw=reg.installing||reg.waiting||reg.active;
+  if(sw.state!=='activated')await new Promise((ok,no)=>{
+    const check=()=>{if(sw.state==='activated')ok();else if(sw.state==='redundant')no(Error('worker'));};
+    sw.addEventListener('statechange',check);check();
+  });
+  return reg.active||sw;
+}
+let worker=register().catch(()=>null);
+const config=()=>fetch(BASE+'/config.json',{cache:'no-cache'}).then(r=>r.json());
+async function directory(key,id){
+  const r=await fetch(BASE+'/m/'+id+'.bin');
+  if(!r.ok)throw Error('directory');
+  return JSON.parse(new TextDecoder().decode(await dec(key,await r.arrayBuffer())));
+}
+async function openPath(path,auto){
+  const url=new URL(BASE+'/app'+path,location.origin);
+  if(url.origin!==location.origin||!url.pathname.startsWith(BASE+'/app/'))return false;
+  const sw=await worker;
+  if(!sw)throw Error('worker');
+  if(auto){
+    const prior=Number(sessionStorage.getItem('ps-open')||0);
+    if(Date.now()-prior<15000)return false;
+    sessionStorage.setItem('ps-open',String(Date.now()));
+  }
+  sw.postMessage('reload-keys');
+  location.replace(url.href);
+  return true;
+}
+const box=document.getElementById('open');
+function link(path,title){
+  const a=document.createElement('a');
+  a.href=BASE+'/app'+path;a.textContent=title;
+  a.style.cssText='display:inline-block;margin:.6rem .5rem 0;color:#14635f';
+  box.appendChild(a);
+}
+async function restore(){
+  if(params.has('logout')){
+    await clearAll();sessionStorage.removeItem('ps-open');history.replaceState(null,'',BASE+'/');return;
+  }
+  const db=await idb();
+  const rows=await new Promise((ok,no)=>{
+    const out=[],c=db.transaction('k','readwrite').objectStore('k').openCursor();
+    c.onsuccess=()=>{const r=c.result;if(!r){ok(out);return;}
+      if(r.value?.raw&&r.value.exp>Date.now())out.push({id:r.key,v:r.value});else r.delete();
+      r.continue();};c.onerror=()=>no(c.error);
+  });
+  db.close();
+  if(!rows.length)return;
+  msg.textContent='正在打开已解锁的项目…';
+  let opened=false;
+  const tables=await Promise.allSettled(rows.map(async r=>{
+    const k=await crypto.subtle.importKey('raw',r.v.raw,{name:'AES-CBC'},false,['decrypt']);
+    const t=await directory(k,r.id);
+    if(r.v.exp<=Date.now())return;
+    link(t.__home__,t.__title__||t.__home__.split('/').pop());
+    if(wants(t)&&!go.disabled&&!opened)opened=await openPath(next,true);
+    return r.id;
+  }));
+  if(opened||go.disabled)return;
+  msg.textContent=tables.some(t=>t.status==='rejected')?'有项目未能加载，请检查连接并刷新。':'';
+  if(box.childElementCount)link('/logout','退出全部项目');
+  const cfg=await config();
+  if(cfg.g&&cfg.entries.length&&cfg.entries.every(e=>tables.some(t=>t.value===e.id))){
+    link('/','全部页面');
+    if(next&&!go.disabled&&next.startsWith('/')&&!next.startsWith('//')&&next!='/logout')await openPath(next,true);
+  }
+}
+restore().catch(()=>{if(!go.disabled)msg.textContent='无法载入登录状态，请检查连接和站点存储。'});
 document.getElementById('f').addEventListener('submit', async ev => {
   ev.preventDefault();
   const msg = document.getElementById('msg'), go = document.getElementById('go');
   msg.textContent = ''; go.disabled = true;
   try {
-    const cfg = await (await fetch(BASE + '/config.json', {cache:'no-store'})).json();
+    const cfg=await config();
     const raw = await crypto.subtle.importKey('raw', new TextEncoder().encode(document.getElementById('pw').value), 'PBKDF2', false, ['deriveBits']);
     let hit = null;
     for (const e of cfg.entries) {
@@ -74,14 +119,9 @@ document.getElementById('f').addEventListener('submit', async ev => {
     }
     if (!hit) { msg.textContent = '密码不对'; go.disabled = false; return; }
     await put(hit.id, hit.bits);
-    const table = JSON.parse(new TextDecoder().decode(await dec(hit.key, await (await fetch(BASE + '/m/' + hit.id + '.bin', {cache:'no-store'})).arrayBuffer())));
-    const reg = await navigator.serviceWorker.register(BASE + '/sw.js', {scope: BASE + '/app/'});
-    // ready only resolves for pages inside the worker's scope, so wait on the registration itself.
-    const sw = reg.installing || reg.waiting || reg.active;
-    if (sw && sw.state !== 'activated') await new Promise(ok => sw.addEventListener('statechange', () => { if (sw.state === 'activated') ok(); }));
-    (reg.active || sw).postMessage('reload-keys');
-    const next = params.get('next');
-    location.href = BASE + '/app' + (next && table[next] ? next : table.__home__);
-  } catch (err) { msg.textContent = '无法打开：' + err.message; go.disabled = false; }
+    document.getElementById('pw').value='';
+    const table=await directory(hit.key,hit.id);
+    await openPath(wants(table)?next:table.__home__,false);
+  } catch (_) { msg.textContent='页面加载失败，请检查连接和站点存储后刷新。'; go.disabled=false; }
 });
 </script></body></html>
